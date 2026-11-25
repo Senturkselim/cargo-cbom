@@ -1,6 +1,6 @@
 [package]
 name = "cargo-cbom"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.86"
 description = "Post-quantum readiness check and CycloneDX Cryptography Bill of Materials (CBOM) for Rust projects"
@@ -9,7 +9,7 @@ repository = "https://github.com/Senturkselim/cargo-cbom"
 readme = "README.md"
 keywords = ["cbom", "post-quantum", "cryptography", "cargo-subcommand", "cyclonedx"]
 categories = ["development-tools::cargo-plugins", "cryptography", "command-line-utilities"]
-include = ["src/**/*", "rules/**/*", "README.md", "README.tr.md", "LICENSE-MIT", "LICENSE-APACHE", "CHANGELOG.md"]
+include = ["/src/**/*", "/rules/**/*", "/README.md", "/README.tr.md", "/LICENSE-MIT", "/LICENSE-APACHE", "/CHANGELOG.md"]
 
 [[bin]]
 name = "cargo-cbom"
