@@ -163,6 +163,50 @@ pub enum CryptoFunction {
     Unknown,
 }
 
+/// How directly the build ties an algorithm to the project.
+///
+/// Both values come from manifest analysis (the resolved dependency graph and
+/// features). Neither means the code was seen calling the algorithm.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Basis {
+    /// A compiled-in crate provides the algorithm; whether your code calls it
+    /// is not checked.
+    #[default]
+    Compiled,
+    /// The crate's resolved version and features make it use the algorithm by
+    /// default, e.g. the key exchange groups and certificate signatures rustls
+    /// accepts.
+    Configured,
+}
+
+impl Basis {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Basis::Compiled => "compiled",
+            Basis::Configured => "configured",
+        }
+    }
+
+    /// Confidence (0 to 1) reported as CycloneDX evidence for this basis.
+    /// Configured is not 1.0 because application code can still install
+    /// another provider or change the defaults at runtime.
+    pub fn confidence(self) -> f64 {
+        match self {
+            Basis::Compiled => 0.5,
+            Basis::Configured => 0.9,
+        }
+    }
+}
+
+impl fmt::Display for Basis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Optional topic of a rule, used to build the report headline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

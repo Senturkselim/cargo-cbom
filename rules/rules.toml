@@ -11,6 +11,23 @@
 # `status` is the verdict for the project. Each algorithm's `status` describes the
 # algorithm itself. If `status` is omitted, the worst algorithm status is used.
 #
+# `basis` says how the build ties the listed algorithms to the project:
+#   compiled     (default) the crate provides them; whether your code calls them is
+#                not checked
+#   configured   the crate's version and features make it use them by default, e.g.
+#                the key exchange groups and certificate signatures of a TLS library
+# An algorithm can set its own `basis`, and its own `versions` to be listed only for
+# some versions of the crate (the rule then needs an explicit `status`).
+#
+# `linked = true` marks a crate whose output is linked into the binary even though it
+# is a build-dependency (vendored C libraries such as openssl-src); it is then scanned
+# as shipped code, without the build-time crates it depends on.
+#
+# `examples` are test cases: a crate version, the features Cargo enabled, and whether
+# the rule applies (`matches = false` for a case where it must not). `cargo test` and
+# `cargo cbom --check-rules` run them. Every rule needs an example that matches; rules
+# with version or feature conditions also need one that does not.
+#
 # Statuses:   classically-broken, known-vulnerable, quantum-vulnerable, pre-standard-pq,
 #             depends, symmetric, hybrid, post-quantum
 # Primitives: drbg, mac, block-cipher, stream-cipher, signature, hash, pke, xof, kdf,
@@ -22,9 +39,11 @@
 schema = 1
 
 # ---------------------------------------------------------------------------
-# TLS: rustls key exchange. The provider and the `prefer-post-quantum` feature
-# decide whether the hybrid X25519MLKEM768 group is used.
-# Checked against rustls 0.23.21, 0.23.22, 0.23.26, 0.23.27 and 0.23.46.
+# TLS: rustls. The provider and the `prefer-post-quantum` feature decide whether
+# the hybrid X25519MLKEM768 group is used. Key exchange groups and certificate
+# signature algorithms were read from each provider's DEFAULT_KX_GROUPS and
+# SUPPORTED_SIG_ALGS in rustls 0.21.12, 0.22.4, 0.23.0, 0.23.21, 0.23.22, 0.23.26,
+# 0.23.27, 0.23.43, 0.23.44 and 0.23.46.
 # ---------------------------------------------------------------------------
 
 [[rule]]
@@ -37,6 +56,10 @@ category = "tls"
 status = "depends"
 note = "rustls 0.24 changes how crypto providers are packaged and cargo-cbom does not model it yet. Check which provider your application installs."
 reference = "https://github.com/rustls/rustls"
+examples = [
+  { version = "0.24.0-dev.3", features = ["std"] },
+  { version = "0.23.46", features = ["aws-lc-rs", "aws_lc_rs", "default", "log", "logging", "prefer-post-quantum", "std", "tls12"], matches = false },
+]
 
 [[rule]]
 id = "rustls-legacy"
@@ -46,13 +69,23 @@ versions = "<0.23.0"
 title = "rustls before 0.23, classical only"
 category = "tls"
 status = "quantum-vulnerable"
-note = "rustls before 0.23 only offers classical key exchange (X25519, P-256, P-384)."
+note = "rustls before 0.23 only offers classical key exchange (X25519, P-256, P-384) and classical certificate signatures."
 fix = "Upgrade to rustls 0.23.27 or later with the aws-lc-rs provider, where X25519MLKEM768 is preferred by default."
 reference = "https://docs.rs/rustls/latest/rustls/#cryptography-providers"
+basis = "configured"
 algorithms = [
   { name = "X25519", primitive = "key-agree", status = "quantum-vulnerable" },
   { name = "ECDH P-256", primitive = "key-agree", status = "quantum-vulnerable" },
   { name = "ECDH P-384", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDSA P-256", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ECDSA P-384", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "RSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+]
+examples = [
+  { version = "0.21.12", features = ["default", "log", "logging", "tls12"] },
+  { version = "0.22.4", features = ["default", "log", "logging", "ring", "tls12"] },
+  { version = "0.23.0", features = ["aws_lc_rs", "default", "log", "logging", "std", "tls12"], matches = false },
 ]
 
 [[rule]]
@@ -63,8 +96,13 @@ features_any = ["custom-provider"]
 title = "custom crypto provider"
 category = "tls"
 status = "depends"
-note = "The `custom-provider` feature is enabled, so the application supplies its own CryptoProvider and key exchange depends on it."
+note = "The `custom-provider` feature is enabled, so rustls does not fall back to a built-in provider: the application supplies its own CryptoProvider and key exchange depends on it (checked in 0.23.46)."
 reference = "https://docs.rs/rustls/latest/rustls/#cryptography-providers"
+examples = [
+  { version = "0.23.46", features = ["custom-provider", "std", "tls12"] },
+  { version = "0.23.46", features = ["aws-lc-rs", "aws_lc_rs", "custom-provider", "std", "tls12"] },
+  { version = "0.23.46", features = ["std", "tls12"], matches = false },
+]
 
 [[rule]]
 id = "rustls-two-providers"
@@ -74,9 +112,27 @@ features_all = ["aws_lc_rs", "ring"]
 title = "aws-lc-rs and ring both compiled in"
 category = "tls"
 status = "depends"
-note = "With both providers compiled in, rustls cannot pick a default from crate features: the provider your code installs, or the one a dependency chooses, decides. aws-lc-rs offers X25519MLKEM768; ring has no post-quantum key exchange."
+note = "With both providers compiled in, rustls cannot pick a default from crate features: the provider your code installs, or the one a dependency chooses, decides. aws-lc-rs offers X25519MLKEM768 and ML-DSA certificates; ring has no post-quantum algorithms. In a workspace this often comes from Cargo's feature unification: one member enables aws-lc-rs and another ring."
 fix = "Call `rustls::crypto::aws_lc_rs::default_provider().install_default()` at startup and enable rustls' `prefer-post-quantum` feature."
 reference = "https://docs.rs/rustls/latest/rustls/#cryptography-providers"
+algorithms = [
+  { name = "X25519MLKEM768", primitive = "kem", status = "hybrid", nist_level = 3, versions = ">=0.23.22" },
+  { name = "X25519", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDH P-256", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDH P-384", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDSA P-256", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ECDSA P-384", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ECDSA P-521", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "RSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ML-DSA", primitive = "signature", parameter_set = "44", functions = ["sign", "verify"], status = "post-quantum", nist_level = 2, versions = ">=0.23.44" },
+  { name = "ML-DSA", primitive = "signature", parameter_set = "65", functions = ["sign", "verify"], status = "post-quantum", nist_level = 3, versions = ">=0.23.44" },
+  { name = "ML-DSA", primitive = "signature", parameter_set = "87", functions = ["sign", "verify"], status = "post-quantum", nist_level = 5, versions = ">=0.23.44" },
+]
+examples = [
+  { version = "0.23.46", features = ["aws-lc-rs", "aws_lc_rs", "ring", "std"] },
+  { version = "0.23.46", features = ["log", "logging", "ring", "std", "tls12"], matches = false },
+]
 
 [[rule]]
 id = "rustls-ring"
@@ -87,13 +143,22 @@ features_none = ["aws_lc_rs"]
 title = "ring provider, no post-quantum groups"
 category = "tls"
 status = "quantum-vulnerable"
-note = "The ring provider only offers X25519, P-256 and P-384 key exchange; it has no post-quantum groups (checked in rustls 0.23.46)."
+note = "The ring provider only offers X25519, P-256 and P-384 key exchange and ECDSA, Ed25519 and RSA certificates; it has no post-quantum algorithms (checked in rustls 0.23.46)."
 fix = "Switch to the aws-lc-rs provider: enable rustls' `aws_lc_rs` and `prefer-post-quantum` features (rustls 0.23.27+) and call `rustls::crypto::aws_lc_rs::default_provider().install_default()` at startup. Some clients, such as ureq 3, use ring unless a provider is installed."
 reference = "https://docs.rs/rustls/latest/rustls/#cryptography-providers"
+basis = "configured"
 algorithms = [
   { name = "X25519", primitive = "key-agree", status = "quantum-vulnerable" },
   { name = "ECDH P-256", primitive = "key-agree", status = "quantum-vulnerable" },
   { name = "ECDH P-384", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDSA P-256", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ECDSA P-384", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "RSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+]
+examples = [
+  { version = "0.23.46", features = ["log", "logging", "ring", "std", "tls12"] },
+  { version = "0.23.46", features = ["aws-lc-rs", "aws_lc_rs", "ring", "std"], matches = false },
 ]
 
 [[rule]]
@@ -108,43 +173,87 @@ status = "quantum-vulnerable"
 note = "rustls before 0.23.22 has no built-in post-quantum key exchange; it needed the separate rustls-post-quantum crate."
 fix = "Upgrade to rustls 0.23.27 or later, where X25519MLKEM768 is built in and preferred by default."
 reference = "https://docs.rs/rustls/latest/rustls/#cryptography-providers"
+basis = "configured"
 algorithms = [
   { name = "X25519", primitive = "key-agree", status = "quantum-vulnerable" },
   { name = "ECDH P-256", primitive = "key-agree", status = "quantum-vulnerable" },
   { name = "ECDH P-384", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDSA P-256", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ECDSA P-384", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ECDSA P-521", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "RSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+]
+examples = [
+  { version = "0.23.21", features = ["aws_lc_rs", "default", "log", "logging", "std", "tls12"] },
+  { version = "0.23.0", features = ["aws_lc_rs", "default", "log", "logging", "std", "tls12"] },
+  { version = "0.23.22", features = ["aws_lc_rs", "default", "log", "logging", "std", "tls12"], matches = false },
 ]
 
 [[rule]]
 id = "rustls-pq-preferred"
 crate = "rustls"
 group = "rustls-kx"
-versions = ">=0.23.22"
+versions = ">=0.23.22, <0.24.0-0"
 features_all = ["aws_lc_rs", "prefer-post-quantum"]
 title = "aws-lc-rs provider, post-quantum preferred"
 category = "tls"
 status = "hybrid"
-note = "X25519MLKEM768 is offered first. Classical X25519, P-256 and P-384 remain as fallbacks for peers without post-quantum support."
+note = "X25519MLKEM768 is offered first; classical X25519, P-256 and P-384 remain as fallbacks for peers without post-quantum support. Certificates can be ECDSA, Ed25519 or RSA, and from rustls 0.23.44 also ML-DSA (public CAs do not issue ML-DSA certificates yet)."
 reference = "https://docs.rs/rustls/latest/rustls/#cryptography-providers"
+basis = "configured"
 algorithms = [
   { name = "X25519MLKEM768", primitive = "kem", status = "hybrid", nist_level = 3 },
+  { name = "X25519", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDH P-256", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDH P-384", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDSA P-256", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ECDSA P-384", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ECDSA P-521", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "RSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ML-DSA", primitive = "signature", parameter_set = "44", functions = ["sign", "verify"], status = "post-quantum", nist_level = 2, versions = ">=0.23.44" },
+  { name = "ML-DSA", primitive = "signature", parameter_set = "65", functions = ["sign", "verify"], status = "post-quantum", nist_level = 3, versions = ">=0.23.44" },
+  { name = "ML-DSA", primitive = "signature", parameter_set = "87", functions = ["sign", "verify"], status = "post-quantum", nist_level = 5, versions = ">=0.23.44" },
+]
+examples = [
+  { version = "0.23.46", features = ["aws-lc-rs", "aws_lc_rs", "default", "log", "logging", "prefer-post-quantum", "std", "tls12"] },
+  { version = "0.23.22", features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] },
+  { version = "0.23.46", features = ["aws-lc-rs", "aws_lc_rs", "std", "tls12"], matches = false },
 ]
 
 [[rule]]
 id = "rustls-pq-not-preferred"
 crate = "rustls"
 group = "rustls-kx"
-versions = ">=0.23.22"
+versions = ">=0.23.22, <0.24.0-0"
 features_all = ["aws_lc_rs"]
 features_none = ["prefer-post-quantum"]
 title = "aws-lc-rs provider, post-quantum not preferred"
 category = "tls"
 status = "depends"
-note = "X25519MLKEM768 is supported but offered last. As a TLS client, rustls starts with a classical X25519 key share, so the hybrid group is used only if the server asks for it (HelloRetryRequest). As a server, rustls follows the client's preference."
+note = "X25519MLKEM768 is supported but offered last. As a TLS client, rustls starts with a classical X25519 key share, so the hybrid group is used only if the server asks for it (HelloRetryRequest). As a server, rustls follows the client's preference. Certificates can be ECDSA, Ed25519 or RSA, and from rustls 0.23.44 also ML-DSA."
 fix = "Enable rustls' `prefer-post-quantum` feature in your own Cargo.toml, e.g. `rustls = { version = \"0.23.27\", default-features = false, features = [\"prefer-post-quantum\"] }`. Cargo's feature unification applies it to the rustls your dependencies use."
 reference = "https://docs.rs/rustls/latest/rustls/#cryptography-providers"
+basis = "configured"
 algorithms = [
   { name = "X25519MLKEM768", primitive = "kem", status = "hybrid", nist_level = 3 },
   { name = "X25519", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDH P-256", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDH P-384", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDSA P-256", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ECDSA P-384", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ECDSA P-521", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "RSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
+  { name = "ML-DSA", primitive = "signature", parameter_set = "44", functions = ["sign", "verify"], status = "post-quantum", nist_level = 2, versions = ">=0.23.44" },
+  { name = "ML-DSA", primitive = "signature", parameter_set = "65", functions = ["sign", "verify"], status = "post-quantum", nist_level = 3, versions = ">=0.23.44" },
+  { name = "ML-DSA", primitive = "signature", parameter_set = "87", functions = ["sign", "verify"], status = "post-quantum", nist_level = 5, versions = ">=0.23.44" },
+]
+examples = [
+  { version = "0.23.46", features = ["aws-lc-rs", "aws_lc_rs", "std", "tls12"] },
+  { version = "0.23.26", features = ["aws_lc_rs", "default", "log", "logging", "std", "tls12"] },
+  { version = "0.23.46", features = ["aws-lc-rs", "aws_lc_rs", "default", "log", "logging", "prefer-post-quantum", "std", "tls12"], matches = false },
 ]
 
 [[rule]]
@@ -157,6 +266,10 @@ category = "tls"
 status = "depends"
 note = "Neither the aws-lc-rs nor the ring provider is enabled, so the application installs another CryptoProvider and key exchange depends on it."
 reference = "https://docs.rs/rustls/latest/rustls/#cryptography-providers"
+examples = [
+  { version = "0.23.46", features = ["std", "tls12"] },
+  { version = "0.23.46", features = ["ring", "std", "tls12"], matches = false },
+]
 
 [[rule]]
 id = "rustls-post-quantum"
@@ -170,6 +283,7 @@ reference = "https://docs.rs/rustls-post-quantum"
 algorithms = [
   { name = "X25519MLKEM768", primitive = "kem", status = "hybrid", nist_level = 3 },
 ]
+examples = [{ version = "0.2.4" }]
 
 [[rule]]
 id = "ureq-ring-default"
@@ -182,6 +296,10 @@ status = "depends"
 note = "ureq 3 uses the provider set in its TlsConfig, then the process-wide rustls default, then ring (checked in 3.5.2). ring has no post-quantum key exchange, so enabling aws-lc-rs features alone does not change ureq's TLS."
 fix = "Install `rustls::crypto::aws_lc_rs::default_provider()` as the process default at startup, or pass it in ureq's TlsConfig."
 reference = "https://docs.rs/ureq"
+examples = [
+  { version = "3.5.2", features = ["_ring", "_rustls", "_tls", "default", "gzip", "rustls", "rustls-no-provider", "rustls-webpki-roots"] },
+  { version = "3.5.2", features = ["_rustls", "_tls", "rustls-no-provider"], matches = false },
+]
 
 # ---------------------------------------------------------------------------
 # TLS: BoringSSL, OpenSSL and platform TLS
@@ -197,8 +315,14 @@ category = "tls"
 status = "hybrid"
 note = "boring 5.3 and later document that BoringSSL supports and enables X25519MLKEM768 by default."
 reference = "https://docs.rs/boring/latest/boring/#post-quantum-cryptography"
+basis = "configured"
 algorithms = [
   { name = "X25519MLKEM768", primitive = "kem", status = "hybrid", nist_level = 3 },
+]
+examples = [
+  { version = "5.6.0" },
+  { version = "5.3.0" },
+  { version = "5.2.0", matches = false },
 ]
 
 [[rule]]
@@ -212,6 +336,11 @@ status = "depends"
 note = "Older boring releases document only the pre-standard X25519Kyber768Draft00 hybrid, behind an opt-in feature."
 fix = "Upgrade to boring 5.3.0 or later, where X25519MLKEM768 is enabled by default."
 reference = "https://docs.rs/boring/latest/boring/#post-quantum-cryptography"
+examples = [
+  { version = "5.2.0" },
+  { version = "4.22.0" },
+  { version = "5.3.0", matches = false },
+]
 
 [[rule]]
 id = "boring-general"
@@ -226,6 +355,7 @@ algorithms = [
   { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "X25519", primitive = "key-agree", status = "quantum-vulnerable" },
 ]
+examples = [{ version = "5.6.0" }]
 
 [[rule]]
 id = "openssl-src-pq"
@@ -234,14 +364,32 @@ group = "openssl-src-tls"
 versions = ">=300.5.0"
 title = "vendored OpenSSL 3.5+, X25519MLKEM768 by default"
 category = "tls"
+linked = true
 status = "hybrid"
-note = "OpenSSL 3.5 and later put X25519MLKEM768 in the default TLS group list and ship ML-KEM, ML-DSA and SLH-DSA."
+note = "OpenSSL 3.5 and later put X25519MLKEM768 first in the default TLS group list (OpenSSL 4.0 adds SecP256r1MLKEM768) and ship ML-KEM, ML-DSA and SLH-DSA (checked in openssl-src 300.5.5, 300.6.1 and 400.0.2). openssl-src is a build-dependency of openssl-sys, but the OpenSSL it builds is linked into your binary."
 reference = "https://developers.cloudflare.com/ssl/post-quantum-cryptography/pqc-support/"
+basis = "configured"
 algorithms = [
   { name = "X25519MLKEM768", primitive = "kem", status = "hybrid", nist_level = 3 },
-  { name = "ML-KEM", primitive = "kem", status = "post-quantum" },
-  { name = "ML-DSA", primitive = "signature", status = "post-quantum" },
-  { name = "SLH-DSA", primitive = "signature", status = "post-quantum" },
+  { name = "SecP256r1MLKEM768", primitive = "kem", status = "hybrid", nist_level = 3, versions = ">=400.0.0" },
+  { name = "curveSM2MLKEM768", primitive = "kem", status = "hybrid", nist_level = 3, versions = ">=400.0.0" },
+  { name = "X25519", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDH P-256", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "X448", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDH P-384", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDH P-521", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDH SM2", primitive = "key-agree", status = "quantum-vulnerable", versions = ">=400.0.0" },
+  { name = "FFDHE", primitive = "key-agree", parameter_set = "2048", status = "quantum-vulnerable" },
+  { name = "FFDHE", primitive = "key-agree", parameter_set = "3072", status = "quantum-vulnerable" },
+  { name = "ML-KEM", primitive = "kem", status = "post-quantum", basis = "compiled" },
+  { name = "ML-DSA", primitive = "signature", status = "post-quantum", basis = "compiled" },
+  { name = "SLH-DSA", primitive = "signature", status = "post-quantum", basis = "compiled" },
+]
+examples = [
+  { version = "300.5.5+3.5.5", features = ["default"] },
+  { version = "300.6.1+3.6.3", features = ["default"] },
+  { version = "400.0.2+4.0.3", features = ["default"] },
+  { version = "300.4.2+3.4.1", features = ["default"], matches = false },
 ]
 
 [[rule]]
@@ -251,13 +399,28 @@ group = "openssl-src-tls"
 versions = "<300.5.0"
 title = "vendored OpenSSL before 3.5, classical only"
 category = "tls"
+linked = true
 status = "quantum-vulnerable"
-note = "OpenSSL before 3.5 has no built-in ML-KEM, so TLS key exchange is classical."
+note = "OpenSSL before 3.5 has no built-in ML-KEM, so TLS key exchange is classical (default groups checked in openssl-src 111.28.2, 300.0.0 and 300.4.2)."
 fix = "Upgrade openssl-src to 300.5.0 or later (OpenSSL 3.5+)."
 reference = "https://developers.cloudflare.com/ssl/post-quantum-cryptography/pqc-support/"
+basis = "configured"
 algorithms = [
   { name = "X25519", primitive = "key-agree", status = "quantum-vulnerable" },
   { name = "ECDH P-256", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "X448", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDH P-521", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ECDH P-384", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "FFDHE", primitive = "key-agree", parameter_set = "2048", status = "quantum-vulnerable", versions = ">=300.0.0" },
+  { name = "FFDHE", primitive = "key-agree", parameter_set = "3072", status = "quantum-vulnerable", versions = ">=300.0.0" },
+  { name = "FFDHE", primitive = "key-agree", parameter_set = "4096", status = "quantum-vulnerable", versions = ">=300.0.0" },
+  { name = "FFDHE", primitive = "key-agree", parameter_set = "6144", status = "quantum-vulnerable", versions = ">=300.0.0" },
+  { name = "FFDHE", primitive = "key-agree", parameter_set = "8192", status = "quantum-vulnerable", versions = ">=300.0.0" },
+]
+examples = [
+  { version = "300.4.2+3.4.1", features = ["default"] },
+  { version = "111.28.2+1.1.1w", features = ["default"] },
+  { version = "300.5.5+3.5.5", features = ["default"], matches = false },
 ]
 
 [[rule]]
@@ -269,6 +432,10 @@ category = "tls"
 status = "depends"
 note = "Links the OpenSSL (or compatible library) installed on the build machine. TLS uses X25519MLKEM768 by default only with OpenSSL 3.5 or later; check with `openssl version`."
 reference = "https://docs.rs/openssl"
+examples = [
+  { version = "0.9.118" },
+  { version = "0.9.118", features = ["openssl-src", "vendored"], matches = false },
+]
 
 [[rule]]
 id = "openssl-general"
@@ -284,6 +451,7 @@ algorithms = [
   { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "X25519", primitive = "key-agree", status = "quantum-vulnerable" },
 ]
+examples = [{ version = "0.10.82" }]
 
 [[rule]]
 id = "native-tls"
@@ -293,6 +461,7 @@ category = "tls"
 status = "depends"
 note = "Uses the operating system's TLS library (OpenSSL on Linux, Schannel on Windows, Security.framework on Apple platforms). Post-quantum key exchange depends on that library; on Linux it needs OpenSSL 3.5 or later."
 reference = "https://docs.rs/native-tls"
+examples = [{ version = "0.2.18" }]
 
 # ---------------------------------------------------------------------------
 # General-purpose crypto libraries
@@ -317,6 +486,7 @@ algorithms = [
   { name = "ML-DSA", primitive = "signature", parameter_set = "65", status = "post-quantum", nist_level = 3 },
   { name = "ML-DSA", primitive = "signature", parameter_set = "87", status = "post-quantum", nist_level = 5 },
 ]
+examples = [{ version = "1.19.0" }]
 
 [[rule]]
 id = "ring"
@@ -335,6 +505,7 @@ algorithms = [
   { name = "SHA-2", primitive = "hash", status = "symmetric" },
   { name = "HMAC", primitive = "mac", status = "symmetric" },
 ]
+examples = [{ version = "0.17.14" }]
 
 [[rule]]
 id = "libsodium-sys-stable"
@@ -349,6 +520,7 @@ algorithms = [
   { name = "ML-KEM", primitive = "kem", parameter_set = "768", status = "post-quantum", nist_level = 3 },
   { name = "X-Wing", primitive = "kem", status = "hybrid", nist_level = 3 },
 ]
+examples = [{ version = "1.24.6" }]
 
 [[rule]]
 id = "sodiumoxide"
@@ -363,6 +535,7 @@ algorithms = [
   { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "XSalsa20-Poly1305", primitive = "ae", status = "symmetric" },
 ]
+examples = [{ version = "0.2.7" }]
 
 # ---------------------------------------------------------------------------
 # Classical public-key crates (broken by Shor's algorithm)
@@ -377,6 +550,7 @@ algorithms = [
   { name = "RSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "RSA", primitive = "pke", functions = ["encrypt", "decrypt"], status = "quantum-vulnerable" },
 ]
+examples = [{ version = "0.10.0" }]
 
 [[rule]]
 id = "p256"
@@ -388,6 +562,7 @@ algorithms = [
   { name = "ECDSA P-256", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "ECDH P-256", primitive = "key-agree", status = "quantum-vulnerable" },
 ]
+examples = [{ version = "0.14.0" }]
 
 [[rule]]
 id = "p384"
@@ -399,6 +574,7 @@ algorithms = [
   { name = "ECDSA P-384", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "ECDH P-384", primitive = "key-agree", status = "quantum-vulnerable" },
 ]
+examples = [{ version = "0.14.0" }]
 
 [[rule]]
 id = "p521"
@@ -410,6 +586,7 @@ algorithms = [
   { name = "ECDSA P-521", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "ECDH P-521", primitive = "key-agree", status = "quantum-vulnerable" },
 ]
+examples = [{ version = "0.14.0" }]
 
 [[rule]]
 id = "k256"
@@ -421,6 +598,7 @@ algorithms = [
   { name = "Schnorr secp256k1 (BIP-340)", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "ECDH secp256k1", primitive = "key-agree", status = "quantum-vulnerable" },
 ]
+examples = [{ version = "0.14.0" }]
 
 [[rule]]
 id = "ecdsa"
@@ -430,6 +608,7 @@ reference = "https://docs.rs/ecdsa"
 algorithms = [
   { name = "ECDSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
 ]
+examples = [{ version = "0.17.0" }]
 
 [[rule]]
 id = "ed25519-dalek"
@@ -439,6 +618,7 @@ reference = "https://docs.rs/ed25519-dalek"
 algorithms = [
   { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
 ]
+examples = [{ version = "3.0.0" }]
 
 [[rule]]
 id = "ed25519"
@@ -449,6 +629,7 @@ reference = "https://docs.rs/ed25519"
 algorithms = [
   { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
 ]
+examples = [{ version = "3.0.0" }]
 
 [[rule]]
 id = "ed25519-compact"
@@ -458,6 +639,7 @@ reference = "https://docs.rs/ed25519-compact"
 algorithms = [
   { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
 ]
+examples = [{ version = "2.6.1" }]
 
 [[rule]]
 id = "x25519-dalek"
@@ -467,6 +649,7 @@ reference = "https://docs.rs/x25519-dalek"
 algorithms = [
   { name = "X25519", primitive = "key-agree", status = "quantum-vulnerable" },
 ]
+examples = [{ version = "3.0.0" }]
 
 [[rule]]
 id = "curve25519-dalek"
@@ -477,6 +660,7 @@ reference = "https://docs.rs/curve25519-dalek"
 algorithms = [
   { name = "Curve25519", primitive = "other", status = "quantum-vulnerable" },
 ]
+examples = [{ version = "5.0.0" }]
 
 [[rule]]
 id = "ed448-goldilocks"
@@ -487,6 +671,7 @@ reference = "https://docs.rs/ed448-goldilocks"
 algorithms = [
   { name = "Ed448", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
 ]
+examples = [{ version = "0.9.0" }]
 
 [[rule]]
 id = "dsa"
@@ -496,6 +681,7 @@ reference = "https://docs.rs/dsa"
 algorithms = [
   { name = "DSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
 ]
+examples = [{ version = "0.7.0" }]
 
 [[rule]]
 id = "ssh-key"
@@ -508,6 +694,7 @@ algorithms = [
   { name = "ECDSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
 ]
+examples = [{ version = "0.6.7" }]
 
 # ---------------------------------------------------------------------------
 # Tokens, certificates and HPKE
@@ -527,6 +714,7 @@ algorithms = [
   { name = "ECDSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
 ]
+examples = [{ version = "12.0.0" }]
 
 [[rule]]
 id = "jwt-simple-ml-dsa"
@@ -546,6 +734,11 @@ algorithms = [
   { name = "ECDSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
 ]
+examples = [
+  { version = "0.15.1", features = ["default", "jwe", "optimal"] },
+  { version = "0.13.0" },
+  { version = "0.12.17", features = ["pure-rust", "superboring"], matches = false },
+]
 
 [[rule]]
 id = "jwt-simple-classical"
@@ -563,6 +756,10 @@ algorithms = [
   { name = "ECDSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "Ed25519", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
 ]
+examples = [
+  { version = "0.12.17", features = ["pure-rust", "superboring"] },
+  { version = "0.13.0", matches = false },
+]
 
 [[rule]]
 id = "josekit"
@@ -579,6 +776,7 @@ algorithms = [
   { name = "EdDSA", primitive = "signature", functions = ["sign", "verify"], status = "quantum-vulnerable" },
   { name = "ECDH-ES", primitive = "key-agree", status = "quantum-vulnerable" },
 ]
+examples = [{ version = "0.10.4" }]
 
 [[rule]]
 id = "rcgen-aws-lc-rs"
@@ -596,6 +794,11 @@ algorithms = [
   { name = "RSA", primitive = "signature", functions = ["sign"], status = "quantum-vulnerable" },
   { name = "ML-DSA", primitive = "signature", functions = ["sign"], status = "post-quantum" },
 ]
+examples = [
+  { version = "0.14.10", features = ["aws_lc_rs", "crypto", "pem"] },
+  { version = "0.14.10", features = ["crypto", "default", "pem", "ring"], matches = false },
+  { version = "0.13.3", features = ["aws_lc_rs", "crypto", "pem"], matches = false },
+]
 
 [[rule]]
 id = "rcgen-classical"
@@ -609,6 +812,10 @@ algorithms = [
   { name = "ECDSA", primitive = "signature", functions = ["sign"], status = "quantum-vulnerable" },
   { name = "Ed25519", primitive = "signature", functions = ["sign"], status = "quantum-vulnerable" },
   { name = "RSA", primitive = "signature", functions = ["sign"], status = "quantum-vulnerable" },
+]
+examples = [
+  { version = "0.14.10", features = ["crypto", "default", "pem", "ring"] },
+  { version = "0.13.3", features = ["aws_lc_rs", "crypto", "pem"] },
 ]
 
 [[rule]]
@@ -625,6 +832,10 @@ algorithms = [
   { name = "ML-KEM", primitive = "kem", status = "post-quantum" },
   { name = "DHKEM", primitive = "kem", status = "quantum-vulnerable" },
 ]
+examples = [
+  { version = "0.15.1", features = ["alloc", "chacha", "default", "getrandom", "mlkem", "x25519"] },
+  { version = "0.15.1", features = ["alloc", "x25519"], matches = false },
+]
 
 [[rule]]
 id = "hpke-classical"
@@ -638,6 +849,7 @@ reference = "https://docs.rs/hpke"
 algorithms = [
   { name = "DHKEM", primitive = "kem", status = "quantum-vulnerable" },
 ]
+examples = [{ version = "0.15.1", features = ["alloc", "x25519"] }]
 
 # ---------------------------------------------------------------------------
 # Post-quantum crates (NIST FIPS 203, 204, 205)
@@ -654,6 +866,7 @@ algorithms = [
   { name = "ML-KEM", primitive = "kem", parameter_set = "768", functions = ["keygen", "encapsulate", "decapsulate"], status = "post-quantum", nist_level = 3 },
   { name = "ML-KEM", primitive = "kem", parameter_set = "1024", functions = ["keygen", "encapsulate", "decapsulate"], status = "post-quantum", nist_level = 5 },
 ]
+examples = [{ version = "0.3.4" }]
 
 [[rule]]
 id = "ml-dsa-cve-2026-24850"
@@ -671,6 +884,12 @@ algorithms = [
   { name = "ML-DSA", primitive = "signature", parameter_set = "65", functions = ["sign", "verify"], status = "post-quantum", nist_level = 3 },
   { name = "ML-DSA", primitive = "signature", parameter_set = "87", functions = ["sign", "verify"], status = "post-quantum", nist_level = 5 },
 ]
+examples = [
+  { version = "0.1.0-rc.3", features = ["alloc", "default", "pkcs8", "rand_core"] },
+  { version = "0.0.4" },
+  { version = "0.1.0-rc.4", matches = false },
+  { version = "0.1.2", matches = false },
+]
 
 [[rule]]
 id = "ml-dsa"
@@ -684,6 +903,7 @@ algorithms = [
   { name = "ML-DSA", primitive = "signature", parameter_set = "65", functions = ["sign", "verify"], status = "post-quantum", nist_level = 3 },
   { name = "ML-DSA", primitive = "signature", parameter_set = "87", functions = ["sign", "verify"], status = "post-quantum", nist_level = 5 },
 ]
+examples = [{ version = "0.1.2", features = ["alloc", "default", "getrandom", "pkcs8", "rand_core"] }]
 
 [[rule]]
 id = "slh-dsa"
@@ -694,6 +914,7 @@ reference = "https://docs.rs/slh-dsa"
 algorithms = [
   { name = "SLH-DSA", primitive = "signature", functions = ["sign", "verify"], status = "post-quantum" },
 ]
+examples = [{ version = "0.1.0" }]
 
 [[rule]]
 id = "libcrux-ml-kem"
@@ -705,6 +926,7 @@ algorithms = [
   { name = "ML-KEM", primitive = "kem", parameter_set = "768", status = "post-quantum", nist_level = 3 },
   { name = "ML-KEM", primitive = "kem", parameter_set = "1024", status = "post-quantum", nist_level = 5 },
 ]
+examples = [{ version = "0.0.12" }]
 
 [[rule]]
 id = "libcrux-ml-dsa"
@@ -716,6 +938,7 @@ algorithms = [
   { name = "ML-DSA", primitive = "signature", parameter_set = "65", status = "post-quantum", nist_level = 3 },
   { name = "ML-DSA", primitive = "signature", parameter_set = "87", status = "post-quantum", nist_level = 5 },
 ]
+examples = [{ version = "0.0.12" }]
 
 [[rule]]
 id = "fips203"
@@ -725,6 +948,7 @@ reference = "https://docs.rs/fips203"
 algorithms = [
   { name = "ML-KEM", primitive = "kem", status = "post-quantum" },
 ]
+examples = [{ version = "0.5.0" }]
 
 [[rule]]
 id = "fips204"
@@ -734,6 +958,7 @@ reference = "https://docs.rs/fips204"
 algorithms = [
   { name = "ML-DSA", primitive = "signature", status = "post-quantum" },
 ]
+examples = [{ version = "0.5.0" }]
 
 [[rule]]
 id = "fips205"
@@ -743,6 +968,7 @@ reference = "https://docs.rs/fips205"
 algorithms = [
   { name = "SLH-DSA", primitive = "signature", status = "post-quantum" },
 ]
+examples = [{ version = "0.5.0" }]
 
 [[rule]]
 id = "pqcrypto-mlkem"
@@ -752,6 +978,7 @@ reference = "https://docs.rs/pqcrypto-mlkem"
 algorithms = [
   { name = "ML-KEM", primitive = "kem", status = "post-quantum" },
 ]
+examples = [{ version = "0.1.1" }]
 
 [[rule]]
 id = "pqcrypto-mldsa"
@@ -761,6 +988,7 @@ reference = "https://docs.rs/pqcrypto-mldsa"
 algorithms = [
   { name = "ML-DSA", primitive = "signature", status = "post-quantum" },
 ]
+examples = [{ version = "0.1.2" }]
 
 [[rule]]
 id = "x-wing"
@@ -771,6 +999,7 @@ reference = "https://docs.rs/x-wing"
 algorithms = [
   { name = "X-Wing", primitive = "kem", functions = ["keygen", "encapsulate", "decapsulate"], status = "hybrid", nist_level = 3 },
 ]
+examples = [{ version = "0.1.1" }]
 
 [[rule]]
 id = "oqs"
@@ -783,6 +1012,7 @@ algorithms = [
   { name = "ML-KEM", primitive = "kem", status = "post-quantum" },
   { name = "ML-DSA", primitive = "signature", status = "post-quantum" },
 ]
+examples = [{ version = "0.11.0" }]
 
 # ---------------------------------------------------------------------------
 # Pre-standard post-quantum crates
@@ -798,6 +1028,7 @@ reference = "https://docs.rs/pqcrypto-kyber"
 algorithms = [
   { name = "Kyber", primitive = "kem", status = "pre-standard-pq" },
 ]
+examples = [{ version = "0.8.1" }]
 
 [[rule]]
 id = "pqc-kyber"
@@ -809,6 +1040,7 @@ reference = "https://docs.rs/pqc_kyber"
 algorithms = [
   { name = "Kyber", primitive = "kem", status = "pre-standard-pq" },
 ]
+examples = [{ version = "0.7.1" }]
 
 [[rule]]
 id = "pqcrypto-dilithium"
@@ -820,6 +1052,7 @@ reference = "https://docs.rs/pqcrypto-dilithium"
 algorithms = [
   { name = "Dilithium", primitive = "signature", status = "pre-standard-pq" },
 ]
+examples = [{ version = "0.5.0" }]
 
 [[rule]]
 id = "pqcrypto-sphincsplus"
@@ -831,6 +1064,7 @@ reference = "https://docs.rs/pqcrypto-sphincsplus"
 algorithms = [
   { name = "SPHINCS+", primitive = "signature", status = "pre-standard-pq" },
 ]
+examples = [{ version = "0.7.2" }]
 
 [[rule]]
 id = "pqcrypto-falcon"
@@ -841,6 +1075,7 @@ reference = "https://docs.rs/pqcrypto-falcon"
 algorithms = [
   { name = "Falcon", primitive = "signature", status = "pre-standard-pq" },
 ]
+examples = [{ version = "0.4.1" }]
 
 [[rule]]
 id = "pqcrypto-hqc"
@@ -851,6 +1086,7 @@ reference = "https://docs.rs/pqcrypto-hqc"
 algorithms = [
   { name = "HQC", primitive = "kem", status = "pre-standard-pq" },
 ]
+examples = [{ version = "0.2.2" }]
 
 # ---------------------------------------------------------------------------
 # Symmetric primitives (not affected by Shor's algorithm)
@@ -862,6 +1098,7 @@ crate = "aes-gcm"
 title = "AES-GCM (RustCrypto)"
 reference = "https://docs.rs/aes-gcm"
 algorithms = [{ name = "AES-GCM", primitive = "ae", functions = ["encrypt", "decrypt"], status = "symmetric" }]
+examples = [{ version = "0.11.1" }]
 
 [[rule]]
 id = "aes-gcm-siv"
@@ -869,6 +1106,7 @@ crate = "aes-gcm-siv"
 title = "AES-GCM-SIV (RustCrypto)"
 reference = "https://docs.rs/aes-gcm-siv"
 algorithms = [{ name = "AES-GCM-SIV", primitive = "ae", functions = ["encrypt", "decrypt"], status = "symmetric" }]
+examples = [{ version = "0.12.1" }]
 
 [[rule]]
 id = "aes"
@@ -876,6 +1114,7 @@ crate = "aes"
 title = "AES block cipher (RustCrypto)"
 reference = "https://docs.rs/aes"
 algorithms = [{ name = "AES", primitive = "block-cipher", functions = ["encrypt", "decrypt"], status = "symmetric" }]
+examples = [{ version = "0.9.4" }]
 
 [[rule]]
 id = "chacha20poly1305"
@@ -883,6 +1122,7 @@ crate = "chacha20poly1305"
 title = "ChaCha20-Poly1305 (RustCrypto)"
 reference = "https://docs.rs/chacha20poly1305"
 algorithms = [{ name = "ChaCha20-Poly1305", primitive = "ae", functions = ["encrypt", "decrypt"], status = "symmetric" }]
+examples = [{ version = "0.11.0" }]
 
 [[rule]]
 id = "chacha20"
@@ -890,6 +1130,7 @@ crate = "chacha20"
 title = "ChaCha20 stream cipher (RustCrypto)"
 reference = "https://docs.rs/chacha20"
 algorithms = [{ name = "ChaCha20", primitive = "stream-cipher", functions = ["encrypt", "decrypt"], status = "symmetric" }]
+examples = [{ version = "0.10.2" }]
 
 [[rule]]
 id = "sha2"
@@ -897,6 +1138,7 @@ crate = "sha2"
 title = "SHA-2 (RustCrypto)"
 reference = "https://docs.rs/sha2"
 algorithms = [{ name = "SHA-2", primitive = "hash", functions = ["digest"], status = "symmetric" }]
+examples = [{ version = "0.11.1" }]
 
 [[rule]]
 id = "sha3"
@@ -904,6 +1146,7 @@ crate = "sha3"
 title = "SHA-3 and SHAKE (RustCrypto)"
 reference = "https://docs.rs/sha3"
 algorithms = [{ name = "SHA-3", primitive = "hash", functions = ["digest"], status = "symmetric" }]
+examples = [{ version = "0.12.0" }]
 
 [[rule]]
 id = "blake2"
@@ -911,6 +1154,7 @@ crate = "blake2"
 title = "BLAKE2 (RustCrypto)"
 reference = "https://docs.rs/blake2"
 algorithms = [{ name = "BLAKE2", primitive = "hash", functions = ["digest"], status = "symmetric" }]
+examples = [{ version = "0.11.0" }]
 
 [[rule]]
 id = "blake3"
@@ -918,6 +1162,7 @@ crate = "blake3"
 title = "BLAKE3"
 reference = "https://docs.rs/blake3"
 algorithms = [{ name = "BLAKE3", primitive = "hash", functions = ["digest"], status = "symmetric" }]
+examples = [{ version = "1.8.7" }]
 
 [[rule]]
 id = "hmac"
@@ -925,6 +1170,7 @@ crate = "hmac"
 title = "HMAC (RustCrypto)"
 reference = "https://docs.rs/hmac"
 algorithms = [{ name = "HMAC", primitive = "mac", functions = ["tag"], status = "symmetric" }]
+examples = [{ version = "0.13.0" }]
 
 [[rule]]
 id = "hkdf"
@@ -932,6 +1178,7 @@ crate = "hkdf"
 title = "HKDF (RustCrypto)"
 reference = "https://docs.rs/hkdf"
 algorithms = [{ name = "HKDF", primitive = "kdf", functions = ["keyderive"], status = "symmetric" }]
+examples = [{ version = "0.13.0" }]
 
 [[rule]]
 id = "pbkdf2"
@@ -939,6 +1186,7 @@ crate = "pbkdf2"
 title = "PBKDF2 (RustCrypto)"
 reference = "https://docs.rs/pbkdf2"
 algorithms = [{ name = "PBKDF2", primitive = "kdf", functions = ["keyderive"], status = "symmetric" }]
+examples = [{ version = "0.13.0" }]
 
 [[rule]]
 id = "argon2"
@@ -946,6 +1194,7 @@ crate = "argon2"
 title = "Argon2 (RustCrypto)"
 reference = "https://docs.rs/argon2"
 algorithms = [{ name = "Argon2", primitive = "kdf", functions = ["keyderive"], status = "symmetric" }]
+examples = [{ version = "0.6.0" }]
 
 [[rule]]
 id = "scrypt"
@@ -953,6 +1202,7 @@ crate = "scrypt"
 title = "scrypt (RustCrypto)"
 reference = "https://docs.rs/scrypt"
 algorithms = [{ name = "scrypt", primitive = "kdf", functions = ["keyderive"], status = "symmetric" }]
+examples = [{ version = "0.12.0" }]
 
 [[rule]]
 id = "bcrypt"
@@ -960,6 +1210,7 @@ crate = "bcrypt"
 title = "bcrypt"
 reference = "https://docs.rs/bcrypt"
 algorithms = [{ name = "bcrypt", primitive = "kdf", functions = ["keyderive"], status = "symmetric" }]
+examples = [{ version = "0.19.3" }]
 
 # ---------------------------------------------------------------------------
 # Classically broken primitives
@@ -972,6 +1223,7 @@ title = "MD5"
 note = "MD5 collisions are practical; use it only for non-security checksums."
 reference = "https://docs.rs/md5"
 algorithms = [{ name = "MD5", primitive = "hash", functions = ["digest"], status = "classically-broken" }]
+examples = [{ version = "0.8.1" }]
 
 [[rule]]
 id = "md-5"
@@ -980,6 +1232,7 @@ title = "MD5 (RustCrypto)"
 note = "MD5 collisions are practical; use it only for non-security checksums."
 reference = "https://docs.rs/md-5"
 algorithms = [{ name = "MD5", primitive = "hash", functions = ["digest"], status = "classically-broken" }]
+examples = [{ version = "0.11.0" }]
 
 [[rule]]
 id = "sha1"
@@ -988,6 +1241,7 @@ title = "SHA-1 (RustCrypto)"
 note = "SHA-1 collisions are practical; avoid it for signatures and integrity checks."
 reference = "https://docs.rs/sha1"
 algorithms = [{ name = "SHA-1", primitive = "hash", functions = ["digest"], status = "classically-broken" }]
+examples = [{ version = "0.11.0" }]
 
 [[rule]]
 id = "sha-1"
@@ -996,6 +1250,7 @@ title = "SHA-1 (RustCrypto, old crate name)"
 note = "SHA-1 collisions are practical; avoid it for signatures and integrity checks."
 reference = "https://docs.rs/sha-1"
 algorithms = [{ name = "SHA-1", primitive = "hash", functions = ["digest"], status = "classically-broken" }]
+examples = [{ version = "0.10.1" }]
 
 [[rule]]
 id = "des"
@@ -1004,6 +1259,7 @@ title = "DES and 3DES (RustCrypto)"
 note = "DES is broken and 3DES is deprecated; use AES."
 reference = "https://docs.rs/des"
 algorithms = [{ name = "DES/3DES", primitive = "block-cipher", functions = ["encrypt", "decrypt"], status = "classically-broken" }]
+examples = [{ version = "0.9.0" }]
 
 [[rule]]
 id = "rc4"
@@ -1012,3 +1268,4 @@ title = "RC4 (RustCrypto)"
 note = "RC4 is broken; use AES-GCM or ChaCha20-Poly1305."
 reference = "https://docs.rs/rc4"
 algorithms = [{ name = "RC4", primitive = "stream-cipher", functions = ["encrypt", "decrypt"], status = "classically-broken" }]
+examples = [{ version = "0.2.0" }]

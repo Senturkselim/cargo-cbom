@@ -3,7 +3,7 @@
 use crate::model::Scope;
 use anyhow::{Context, Result};
 use cargo_metadata::{DependencyKind, Metadata, Node, NodeDep, Package, PackageId, TargetKind};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Which dependency kinds to follow besides normal dependencies.
 #[derive(Debug, Clone, Copy, Default)]
@@ -83,7 +83,15 @@ impl<'m> Graph<'m> {
     /// Every package reachable from the workspace members, with the best scope
     /// it is reachable in (normal > dev > build), preferring paths that apply
     /// on every platform, and a shortest such path.
-    pub fn reachable(&self, opts: ScopeOptions) -> HashMap<PackageId, Reached> {
+    ///
+    /// `linked` names crates whose output is linked into the artifact even
+    /// though they are build-dependencies (vendored C libraries such as
+    /// openssl-src); they count as shipped code.
+    pub fn reachable(
+        &self,
+        opts: ScopeOptions,
+        linked: &HashSet<&str>,
+    ) -> HashMap<PackageId, Reached> {
         let members = &self.metadata.workspace_members;
         let mut visits: HashMap<PackageId, Visit> = HashMap::new();
         let ignore = opts.ignore_platform_conditions;
@@ -108,6 +116,37 @@ impl<'m> Graph<'m> {
             }
         };
         self.walk(members.to_vec(), Scope::Normal, &mut visits, normal);
+
+        // Build-dependencies whose output is linked in ship too. They are not
+        // walked further: what they depend on only runs at build time.
+        if !linked.is_empty() {
+            let mut shipped: Vec<PackageId> = visits.keys().cloned().collect();
+            shipped.sort_by(|a, b| a.repr.cmp(&b.repr));
+            for edge in [Edge::Unconditional, Edge::Conditional] {
+                for id in &shipped {
+                    for d in self.deps(id) {
+                        let is_linked = self
+                            .package(&d.pkg)
+                            .is_some_and(|p| linked.contains(p.name.as_str()));
+                        if !is_linked || visits.contains_key(&d.pkg) {
+                            continue;
+                        }
+                        if let Some(target) =
+                            pick(&kinds(d, &[DependencyKind::Build], ignore), edge)
+                        {
+                            visits.insert(
+                                d.pkg.clone(),
+                                Visit {
+                                    scope: Scope::Normal,
+                                    parent: Some(id.clone()),
+                                    target,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         // Pass 2: test-only code reached through members' dev-dependencies.
         if opts.include_dev {

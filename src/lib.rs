@@ -15,5 +15,5 @@ pub mod rules;
 
 pub use analyze::{Finding, PackageRef, Report, analyze};
 pub use graph::ScopeOptions;
-pub use model::{Scope, Status};
+pub use model::{Basis, Scope, Status};
 pub use rules::RuleSet;

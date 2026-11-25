@@ -177,8 +177,14 @@ fn write_entry(out: &mut dyn Write, f: &Finding) -> io::Result<()> {
     if let Some(adv) = &f.advisory {
         writeln!(out, "    {RED}advisory:{RED:#} {} ({})", adv.id, adv.url)?;
     }
-    if !f.algorithms.is_empty() {
-        writeln!(out, "    algorithms: {}", algorithm_list(&f.algorithms))?;
+    let lines = algorithm_lines(&f.algorithms, ALGORITHM_WIDTH);
+    for (i, line) in lines.iter().enumerate() {
+        let prefix = if i == 0 {
+            "algorithms: "
+        } else {
+            "            "
+        };
+        writeln!(out, "    {prefix}{line}")?;
     }
     if let Some(note) = &f.note {
         writeln!(out, "    {note}")?;
@@ -197,9 +203,13 @@ fn write_entry(out: &mut dyn Write, f: &Finding) -> io::Result<()> {
     Ok(())
 }
 
-/// `ML-KEM-512/768/1024 (kem), X25519 (key-agree)`: parameter sets of the
-/// same algorithm are merged.
-fn algorithm_list(algorithms: &[Algorithm]) -> String {
+/// Width of the algorithm list before it wraps (plain characters).
+const ALGORITHM_WIDTH: usize = 76;
+
+/// `ML-KEM-512/768/1024, X-Wing (kem); X25519 (key-agree)`: algorithms are
+/// grouped by primitive in order of appearance, parameter sets of the same
+/// algorithm are merged, and lines wrap between groups.
+fn algorithm_lines(algorithms: &[Algorithm], width: usize) -> Vec<String> {
     let mut merged: Vec<(&Algorithm, Vec<&str>)> = Vec::new();
     for a in algorithms {
         match merged
@@ -210,19 +220,53 @@ fn algorithm_list(algorithms: &[Algorithm]) -> String {
             None => merged.push((a, a.parameter_set.as_deref().into_iter().collect())),
         }
     }
-    merged
-        .iter()
-        .map(|(a, params)| {
-            let style = status_style(a.status);
-            let name = if params.is_empty() {
-                a.name.clone()
-            } else {
-                format!("{}-{}", a.name, params.join("/"))
-            };
-            format!("{style}{name}{style:#} ({})", a.primitive)
+
+    // (styled text, plain length) per primitive group.
+    let mut groups: Vec<(crate::model::Primitive, Vec<(String, usize)>)> = Vec::new();
+    for (a, params) in &merged {
+        let name = if params.is_empty() {
+            a.name.clone()
+        } else {
+            format!("{}-{}", a.name, params.join("/"))
+        };
+        let style = status_style(a.status);
+        let item = (format!("{style}{name}{style:#}"), name.chars().count());
+        match groups.iter_mut().find(|(p, _)| *p == a.primitive) {
+            Some((_, items)) => items.push(item),
+            None => groups.push((a.primitive, vec![item])),
+        }
+    }
+    let groups: Vec<(String, usize)> = groups
+        .into_iter()
+        .map(|(primitive, items)| {
+            let suffix = format!(" ({primitive})");
+            let len =
+                items.iter().map(|(_, n)| n).sum::<usize>() + 2 * (items.len() - 1) + suffix.len();
+            let text: Vec<String> = items.into_iter().map(|(s, _)| s).collect();
+            (format!("{}{suffix}", text.join(", ")), len)
         })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect();
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0;
+    for (text, len) in groups {
+        if current_len > 0 && current_len + 2 + len > width {
+            current.push(';');
+            lines.push(std::mem::take(&mut current));
+            current_len = 0;
+        }
+        if current_len > 0 {
+            current.push_str("; ");
+            current_len += 2;
+        }
+        current.push_str(&text);
+        current_len += len;
+    }
+    if current_len > 0 {
+        lines.push(current);
+    }
+    lines
 }
 
 /// `a → b → c`, eliding the middle of long chains.
@@ -249,22 +293,72 @@ mod tests {
         assert_eq!(short_path(&p), "c0 → c1 → c2");
     }
 
-    #[test]
-    fn parameter_sets_are_merged() {
-        let alg = |name: &str, p: Option<&str>, status| Algorithm {
+    fn alg(name: &str, primitive: Primitive, p: Option<&str>, status: Status) -> Algorithm {
+        Algorithm {
             name: name.into(),
-            primitive: Primitive::Kem,
+            primitive,
             functions: vec![],
             status,
             parameter_set: p.map(Into::into),
             nist_level: None,
-        };
-        let list = algorithm_list(&[
-            alg("ML-KEM", Some("512"), Status::PostQuantum),
-            alg("ML-KEM", Some("768"), Status::PostQuantum),
-            alg("X-Wing", None, Status::Hybrid),
-        ]);
-        let plain = anstream::adapter::strip_str(&list).to_string();
-        assert_eq!(plain, "ML-KEM-512/768 (kem), X-Wing (kem)");
+            basis: crate::model::Basis::Compiled,
+        }
+    }
+
+    fn plain(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| anstream::adapter::strip_str(l).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn parameter_sets_are_merged() {
+        let lines = algorithm_lines(
+            &[
+                alg("ML-KEM", Primitive::Kem, Some("512"), Status::PostQuantum),
+                alg("ML-KEM", Primitive::Kem, Some("768"), Status::PostQuantum),
+                alg("X-Wing", Primitive::Kem, None, Status::Hybrid),
+            ],
+            ALGORITHM_WIDTH,
+        );
+        assert_eq!(plain(&lines), ["ML-KEM-512/768, X-Wing (kem)"]);
+    }
+
+    #[test]
+    fn algorithms_are_grouped_by_primitive_and_wrapped() {
+        let qv = Status::QuantumVulnerable;
+        let algorithms = [
+            alg("X25519MLKEM768", Primitive::Kem, None, Status::Hybrid),
+            alg("X25519", Primitive::KeyAgree, None, qv),
+            alg("ECDH P-256", Primitive::KeyAgree, None, qv),
+            alg("ECDSA P-256", Primitive::Signature, None, qv),
+            alg("Ed25519", Primitive::Signature, None, qv),
+            alg(
+                "ML-DSA",
+                Primitive::Signature,
+                Some("44"),
+                Status::PostQuantum,
+            ),
+            alg(
+                "ML-DSA",
+                Primitive::Signature,
+                Some("65"),
+                Status::PostQuantum,
+            ),
+        ];
+        assert_eq!(
+            plain(&algorithm_lines(&algorithms, 200)),
+            ["X25519MLKEM768 (kem); X25519, ECDH P-256 (key-agree); \
+              ECDSA P-256, Ed25519, ML-DSA-44/65 (signature)"]
+        );
+        assert_eq!(
+            plain(&algorithm_lines(&algorithms, 60)),
+            [
+                "X25519MLKEM768 (kem); X25519, ECDH P-256 (key-agree);",
+                "ECDSA P-256, Ed25519, ML-DSA-44/65 (signature)"
+            ]
+        );
+        assert!(algorithm_lines(&[], 60).is_empty());
     }
 }

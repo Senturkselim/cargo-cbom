@@ -2,9 +2,13 @@
 //!
 //! Output is deterministic (no serial number or timestamp, sorted arrays) so
 //! a committed `cbom.json` gives clean diffs.
+//!
+//! Each crypto asset carries CycloneDX `evidence.identity`: one
+//! `manifest-analysis` method per crate and rule that lists the algorithm,
+//! with a confidence taken from the algorithm's basis (see `Basis`).
 
 use crate::analyze::{PackageRef, Report};
-use crate::model::Status;
+use crate::model::{Basis, CryptoFunction, Status};
 use crate::rules::Algorithm;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,7 +64,38 @@ fn package_component(p: &PackageRef, kind: &str) -> Map<String, Value> {
     c
 }
 
-fn algorithm_component(a: &Algorithm, status: Status) -> Value {
+/// One algorithm asset, merged from every crate that lists it.
+struct Asset {
+    algorithm: Algorithm,
+    /// Worst status reported for the algorithm.
+    status: Status,
+    functions: BTreeSet<CryptoFunction>,
+    nist_level: Option<u8>,
+    /// (description of the source, basis) for evidence methods.
+    sources: BTreeSet<(String, Basis)>,
+}
+
+impl Asset {
+    fn new(a: &Algorithm) -> Self {
+        Self {
+            algorithm: a.clone(),
+            status: a.status,
+            functions: BTreeSet::new(),
+            nist_level: None,
+            sources: BTreeSet::new(),
+        }
+    }
+
+    fn add(&mut self, a: &Algorithm, source: String) {
+        self.status = self.status.min(a.status);
+        self.functions.extend(a.functions.iter().copied());
+        self.nist_level = self.nist_level.or(a.nist_level);
+        self.sources.insert((source, a.basis));
+    }
+}
+
+fn algorithm_component(asset: &Asset) -> Value {
+    let a = &asset.algorithm;
     let mut props = Map::new();
     props.insert("primitive".into(), json!(a.primitive));
     if let Some(p) = &a.parameter_set {
@@ -68,16 +103,34 @@ fn algorithm_component(a: &Algorithm, status: Status) -> Value {
     }
     props.insert("executionEnvironment".into(), json!("software-plain-ram"));
     props.insert("implementationPlatform".into(), json!("generic"));
-    if !a.functions.is_empty() {
-        props.insert("cryptoFunctions".into(), json!(a.functions));
+    if !asset.functions.is_empty() {
+        props.insert("cryptoFunctions".into(), json!(asset.functions));
     }
-    let level = a.nist_level.or(match status {
+    let level = asset.nist_level.or(match asset.status {
         Status::QuantumVulnerable | Status::ClassicallyBroken => Some(0),
         _ => None,
     });
     if let Some(level) = level {
         props.insert("nistQuantumSecurityLevel".into(), json!(level));
     }
+    let methods: Vec<Value> = asset
+        .sources
+        .iter()
+        .map(|(source, basis)| {
+            json!({
+                "technique": "manifest-analysis",
+                "confidence": basis.confidence(),
+                "value": source,
+            })
+        })
+        .collect();
+    let confidence = asset
+        .sources
+        .iter()
+        .map(|(_, basis)| *basis)
+        .max()
+        .unwrap_or_default()
+        .confidence();
     json!({
         "type": "cryptographic-asset",
         "bom-ref": bom_ref_for_algorithm(a),
@@ -86,7 +139,14 @@ fn algorithm_component(a: &Algorithm, status: Status) -> Value {
             "assetType": "algorithm",
             "algorithmProperties": Value::Object(props),
         },
-        "properties": [property("quantum-status", status.as_str())],
+        "evidence": {
+            "identity": [{
+                "field": "name",
+                "confidence": confidence,
+                "methods": methods,
+            }],
+        },
+        "properties": [property("quantum-status", asset.status.as_str())],
     })
 }
 
@@ -105,8 +165,8 @@ pub fn to_cyclonedx(report: &Report) -> Value {
     // Libraries that matched a rule, keyed by bom-ref.
     let mut libraries: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     let mut lib_props: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
-    // Algorithm assets, deduplicated across crates; keep the worst status.
-    let mut assets: BTreeMap<String, (Algorithm, Status)> = BTreeMap::new();
+    // Algorithm assets, deduplicated across crates.
+    let mut assets: BTreeMap<String, Asset> = BTreeMap::new();
     let mut provides: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for f in &report.findings {
@@ -122,10 +182,11 @@ pub fn to_cyclonedx(report: &Report) -> Value {
 
         for a in &f.algorithms {
             let asset_ref = bom_ref_for_algorithm(a);
+            let source = format!("{} {}: rule {}", f.package.name, f.package.version, f.rule);
             assets
                 .entry(asset_ref.clone())
-                .and_modify(|(_, s)| *s = (*s).min(a.status))
-                .or_insert_with(|| (a.clone(), a.status));
+                .or_insert_with(|| Asset::new(a))
+                .add(a, source);
             provides
                 .entry(lib_ref.clone())
                 .or_default()
@@ -146,7 +207,7 @@ pub fn to_cyclonedx(report: &Report) -> Value {
             Value::Object(c)
         })
         .collect();
-    components.extend(assets.values().map(|(a, s)| algorithm_component(a, *s)));
+    components.extend(assets.values().map(algorithm_component));
 
     let dependencies: Vec<Value> = provides
         .into_iter()

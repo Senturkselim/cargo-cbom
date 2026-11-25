@@ -1,12 +1,12 @@
 //! Turns a dependency graph and a rule set into a report.
 
 use crate::graph::{Graph, ScopeOptions};
-use crate::model::{Category, Scope, Status};
+use crate::model::{Basis, Category, Scope, Status};
 use crate::rules::{Advisory, Algorithm, RuleSet};
 use anyhow::Result;
 use cargo_metadata::{Metadata, Package, TargetKind};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// A package as it appears in reports.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -49,6 +49,10 @@ pub struct Finding {
     pub status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<Category>,
+    /// `configured` if the crate's version and features decide which of its
+    /// algorithms are used by default, `compiled` if the crate only provides
+    /// them. Each algorithm also carries its own basis.
+    pub basis: Basis,
     pub package: PackageRef,
     pub scope: Scope,
     /// `true` when a workspace member depends on the package directly.
@@ -110,7 +114,13 @@ impl Report {
 
 pub fn analyze(metadata: &Metadata, rules: &RuleSet, opts: ScopeOptions) -> Result<Report> {
     let graph = Graph::new(metadata)?;
-    let reached = graph.reachable(opts);
+    let linked: HashSet<&str> = rules
+        .rules()
+        .iter()
+        .filter(|r| r.linked)
+        .map(|r| r.crate_name.as_str())
+        .collect();
+    let reached = graph.reachable(opts, &linked);
 
     let label = |id: &cargo_metadata::PackageId| {
         graph
@@ -134,13 +144,14 @@ pub fn analyze(metadata: &Metadata, rules: &RuleSet, opts: ScopeOptions) -> Resu
                 title: rule.title.clone(),
                 status: rule.status,
                 category: rule.category,
+                basis: rule.basis,
                 package: PackageRef::from_package(pkg),
                 scope: how.scope,
                 direct: how.path.len() == 2,
                 path: how.path.iter().map(&label).collect(),
                 targets: how.targets.clone(),
                 evidence: rule.evidence(&pkg.version, &features),
-                algorithms: rule.algorithms.clone(),
+                algorithms: rule.algorithms_for(&pkg.version),
                 note: rule.note.clone(),
                 fix: rule.fix.clone(),
                 advisory: rule.advisory.clone(),

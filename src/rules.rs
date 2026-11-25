@@ -5,8 +5,12 @@
 //! enabled for that crate. Rules that share a `group` are evaluated in file
 //! order and only the first match in a group applies, which keeps mutually
 //! exclusive verdicts (for example the rustls provider rules) simple to write.
+//!
+//! Rules carry `examples`: a crate version and feature set, and whether the
+//! rule should apply. `RuleSet::check_examples` runs them; the test suite
+//! requires them for every built-in rule.
 
-use crate::model::{Category, CryptoFunction, Primitive, Status};
+use crate::model::{Basis, Category, CryptoFunction, Primitive, Status};
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -55,25 +59,83 @@ struct RawRule {
     advisory: Option<Advisory>,
     reference: String,
     #[serde(default)]
-    algorithms: Vec<Algorithm>,
+    basis: Option<Basis>,
+    #[serde(default)]
+    linked: bool,
+    #[serde(default)]
+    algorithms: Vec<RawAlgorithm>,
+    #[serde(default)]
+    examples: Vec<RawExample>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAlgorithm {
+    name: String,
+    primitive: Primitive,
+    #[serde(default)]
+    functions: Vec<CryptoFunction>,
+    status: Status,
+    #[serde(default)]
+    parameter_set: Option<String>,
+    #[serde(default)]
+    nist_level: Option<u8>,
+    #[serde(default)]
+    versions: Option<String>,
+    #[serde(default)]
+    basis: Option<Basis>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExample {
+    version: String,
+    #[serde(default)]
+    features: Vec<String>,
+    #[serde(default = "matches_by_default")]
+    matches: bool,
+}
+
+fn matches_by_default() -> bool {
+    true
 }
 
 /// An algorithm a crate provides. `status` describes the algorithm itself;
 /// the rule's status describes the situation in the project.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Algorithm {
     pub name: String,
     pub primitive: Primitive,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<CryptoFunction>,
     pub status: Status,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter_set: Option<String>,
     /// NIST post-quantum security category (0-6). Quantum-vulnerable
     /// algorithms default to 0 in the CBOM when this is not set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nist_level: Option<u8>,
+    /// How the build ties the algorithm to the project: the rule's `basis`
+    /// unless the algorithm sets its own.
+    pub basis: Basis,
+}
+
+/// An algorithm listed by a rule, optionally only for some crate versions.
+#[derive(Debug, Clone)]
+pub struct RuleAlgorithm {
+    pub algorithm: Algorithm,
+    /// Listed only for these versions; `None` means every version the rule
+    /// matches.
+    pub versions: Option<VersionConstraint>,
+}
+
+/// A test case for a rule: a crate version and feature set, and whether the
+/// rule should apply once group precedence is taken into account.
+#[derive(Debug, Clone)]
+pub struct Example {
+    pub version: Version,
+    pub features: BTreeSet<String>,
+    pub matches: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,10 +249,35 @@ pub struct Rule {
     pub fix: Option<String>,
     pub advisory: Option<Advisory>,
     pub reference: String,
-    pub algorithms: Vec<Algorithm>,
+    /// Default basis for the rule's algorithms.
+    pub basis: Basis,
+    /// The crate's output is linked into the artifact even when it is only a
+    /// build-dependency (vendored C libraries such as openssl-src), so it is
+    /// scanned as shipped code.
+    pub linked: bool,
+    pub algorithms: Vec<RuleAlgorithm>,
+    pub examples: Vec<Example>,
 }
 
 impl Rule {
+    /// The algorithms this rule lists for one version of its crate.
+    pub fn algorithms_for(&self, version: &Version) -> Vec<Algorithm> {
+        self.algorithms
+            .iter()
+            .filter(|a| a.versions.as_ref().is_none_or(|v| v.matches(version)))
+            .map(|a| a.algorithm.clone())
+            .collect()
+    }
+
+    /// `true` if the rule has its own version or feature conditions, so an
+    /// example where it does not apply is meaningful.
+    pub fn is_conditional(&self) -> bool {
+        self.versions.is_some()
+            || !self.features_all.is_empty()
+            || !self.features_any.is_empty()
+            || !self.features_none.is_empty()
+    }
+
     /// Does this rule apply to a package with this name, version and set of
     /// enabled features?
     pub fn matches(&self, name: &str, version: &Version, features: &BTreeSet<String>) -> bool {
@@ -249,7 +336,9 @@ impl Rule {
         {
             ensure!(!f.is_empty(), "rule `{id}`: empty feature name");
         }
-        for a in &raw.algorithms {
+        let basis = raw.basis.unwrap_or_default();
+        let mut algorithms = Vec::with_capacity(raw.algorithms.len());
+        for a in raw.algorithms {
             ensure!(!a.name.is_empty(), "rule `{id}`: algorithm with empty name");
             if let Some(level) = a.nist_level {
                 ensure!(
@@ -257,6 +346,44 @@ impl Rule {
                     "rule `{id}`: nist_level must be 0-6, got {level}"
                 );
             }
+            let versions = a
+                .versions
+                .as_deref()
+                .map(VersionConstraint::parse)
+                .transpose()
+                .with_context(|| format!("rule `{id}`, algorithm `{}`", a.name))?;
+            algorithms.push(RuleAlgorithm {
+                algorithm: Algorithm {
+                    name: a.name,
+                    primitive: a.primitive,
+                    functions: a.functions,
+                    status: a.status,
+                    parameter_set: a.parameter_set,
+                    nist_level: a.nist_level,
+                    basis: a.basis.unwrap_or(basis),
+                },
+                versions,
+            });
+        }
+        let mut examples = Vec::with_capacity(raw.examples.len());
+        for (i, e) in raw.examples.into_iter().enumerate() {
+            let version = Version::parse(&e.version).with_context(|| {
+                format!(
+                    "rule `{id}`, example {}: invalid version `{}`",
+                    i + 1,
+                    e.version
+                )
+            })?;
+            ensure!(
+                e.features.iter().all(|f| !f.is_empty()),
+                "rule `{id}`, example {}: empty feature name",
+                i + 1
+            );
+            examples.push(Example {
+                version,
+                features: e.features.into_iter().collect(),
+                matches: e.matches,
+            });
         }
         if let Some(adv) = &raw.advisory {
             ensure!(
@@ -272,14 +399,21 @@ impl Rule {
             .with_context(|| format!("rule `{id}`"))?;
         let status = match raw.status {
             Some(s) => s,
-            None => raw
-                .algorithms
-                .iter()
-                .map(|a| a.status)
-                .min()
-                .with_context(|| {
-                    format!("rule `{id}`: set `status` or list at least one algorithm")
-                })?,
+            None => {
+                // A default taken from version-dependent algorithms would
+                // change with the version; make the author choose.
+                ensure!(
+                    algorithms.iter().all(|a| a.versions.is_none()),
+                    "rule `{id}`: set `status` when an algorithm has `versions`"
+                );
+                algorithms
+                    .iter()
+                    .map(|a| a.algorithm.status)
+                    .min()
+                    .with_context(|| {
+                        format!("rule `{id}`: set `status` or list at least one algorithm")
+                    })?
+            }
         };
         Ok(Self {
             id,
@@ -296,9 +430,26 @@ impl Rule {
             fix: raw.fix,
             advisory: raw.advisory,
             reference: raw.reference,
-            algorithms: raw.algorithms,
+            basis,
+            linked: raw.linked,
+            algorithms,
+            examples,
         })
     }
+}
+
+/// Outcome of running the examples of a rule set.
+#[derive(Debug, Default)]
+pub struct ExampleReport {
+    /// Number of examples run.
+    pub examples: usize,
+    /// One message per example whose outcome differs from `matches`.
+    pub failures: Vec<String>,
+    /// Rules without an example that should match.
+    pub missing_match: Vec<String>,
+    /// Rules with version or feature conditions but no example that should
+    /// not match.
+    pub missing_no_match: Vec<String>,
 }
 
 /// An ordered, validated collection of rules.
@@ -408,6 +559,53 @@ impl RuleSet {
             }
         }
         out
+    }
+
+    /// Runs every rule's examples against the whole set, so group precedence
+    /// and rules added with `extend` are taken into account.
+    pub fn check_examples(&self) -> ExampleReport {
+        let mut report = ExampleReport::default();
+        for rule in &self.rules {
+            let mut has_match = false;
+            let mut has_no_match = false;
+            for (i, ex) in rule.examples.iter().enumerate() {
+                report.examples += 1;
+                if ex.matches {
+                    has_match = true;
+                } else {
+                    has_no_match = true;
+                }
+                let fired: Vec<&str> = self
+                    .evaluate(&rule.crate_name, &ex.version, &ex.features)
+                    .iter()
+                    .map(|r| r.id.as_str())
+                    .collect();
+                if fired.contains(&rule.id.as_str()) != ex.matches {
+                    let features: Vec<&str> = ex.features.iter().map(String::as_str).collect();
+                    report.failures.push(format!(
+                        "rule `{}`, example {} ({} {} with [{}]): expected it to {}, but the matching rules are: {}",
+                        rule.id,
+                        i + 1,
+                        rule.crate_name,
+                        ex.version,
+                        features.join(", "),
+                        if ex.matches { "match" } else { "not match" },
+                        if fired.is_empty() {
+                            "none".to_string()
+                        } else {
+                            fired.join(", ")
+                        }
+                    ));
+                }
+            }
+            if !has_match {
+                report.missing_match.push(rule.id.clone());
+            }
+            if rule.is_conditional() && !has_no_match {
+                report.missing_no_match.push(rule.id.clone());
+            }
+        }
+        report
     }
 }
 
@@ -592,5 +790,134 @@ status = "depends"
 reference = "https://example.org"
 "#;
         assert!(RuleSet::from_toml(mixed).is_err());
+    }
+
+    #[test]
+    fn every_builtin_rule_has_passing_examples() {
+        let rules = RuleSet::builtin().unwrap();
+        let report = rules.check_examples();
+        assert!(
+            report.failures.is_empty(),
+            "failing rule examples:\n{}",
+            report.failures.join("\n")
+        );
+        assert!(
+            report.missing_match.is_empty(),
+            "rules need an example that matches: {:?}",
+            report.missing_match
+        );
+        assert!(
+            report.missing_no_match.is_empty(),
+            "rules with version or feature conditions need an example with \
+             `matches = false`: {:?}",
+            report.missing_no_match
+        );
+        assert!(report.examples >= rules.len());
+    }
+
+    #[test]
+    fn failing_examples_are_reported() {
+        let rules = RuleSet::from_toml(
+            r#"
+schema = 1
+
+[[rule]]
+id = "needs-x"
+crate = "demo"
+title = "needs x"
+group = "demo"
+features_all = ["x"]
+status = "hybrid"
+reference = "https://example.org"
+examples = [
+  { version = "1.0.0", features = ["x"] },
+  { version = "1.0.0" },
+]
+
+[[rule]]
+id = "fallback"
+crate = "demo"
+title = "fallback"
+group = "demo"
+status = "depends"
+reference = "https://example.org"
+examples = [{ version = "1.0.0", features = ["x"] }]
+"#,
+        )
+        .unwrap();
+        let report = rules.check_examples();
+        assert_eq!(report.examples, 3);
+        assert_eq!(report.failures.len(), 2, "{:#?}", report.failures);
+        assert!(report.failures[0].contains("`needs-x`, example 2"));
+        assert!(report.failures[0].contains("are: fallback"));
+        // The fallback only applies when `needs-x` does not.
+        assert!(report.failures[1].contains("are: needs-x"));
+        assert_eq!(report.missing_no_match, ["needs-x"]);
+    }
+
+    #[test]
+    fn algorithm_versions_limit_listed_algorithms() {
+        let rules = RuleSet::from_toml(
+            r#"
+schema = 1
+[[rule]]
+id = "lib"
+crate = "lib"
+title = "lib"
+status = "depends"
+basis = "configured"
+reference = "https://example.org"
+algorithms = [
+  { name = "X25519", primitive = "key-agree", status = "quantum-vulnerable" },
+  { name = "ML-DSA", primitive = "signature", parameter_set = "65", status = "post-quantum", versions = ">=2.0.0", basis = "compiled" },
+]
+"#,
+        )
+        .unwrap();
+        let rule = &rules.rules()[0];
+        let names = |v: &str| -> Vec<String> {
+            rule.algorithms_for(&Version::parse(v).unwrap())
+                .into_iter()
+                .map(|a| a.name)
+                .collect()
+        };
+        assert_eq!(names("1.9.0"), ["X25519"]);
+        assert_eq!(names("2.0.0"), ["X25519", "ML-DSA"]);
+        let algs = rule.algorithms_for(&v("2.0.0"));
+        assert_eq!(algs[0].basis, Basis::Configured, "inherits the rule basis");
+        assert_eq!(algs[1].basis, Basis::Compiled, "own basis wins");
+    }
+
+    #[test]
+    fn algorithm_versions_need_an_explicit_status() {
+        let src = r#"
+schema = 1
+[[rule]]
+id = "lib"
+crate = "lib"
+title = "lib"
+reference = "https://example.org"
+algorithms = [
+  { name = "ML-DSA", primitive = "signature", status = "post-quantum", versions = ">=2.0.0" },
+]
+"#;
+        let err = RuleSet::from_toml(src).unwrap_err();
+        assert!(format!("{err:#}").contains("set `status`"), "{err:#}");
+    }
+
+    #[test]
+    fn rejects_invalid_example_versions() {
+        let src = r#"
+schema = 1
+[[rule]]
+id = "lib"
+crate = "lib"
+title = "lib"
+status = "depends"
+reference = "https://example.org"
+examples = [{ version = "1.0" }]
+"#;
+        let err = RuleSet::from_toml(src).unwrap_err();
+        assert!(format!("{err:#}").contains("example 1"), "{err:#}");
     }
 }

@@ -14,7 +14,8 @@ use std::process::{Command, ExitCode};
 #[derive(Debug, Parser)]
 #[command(name = "cargo-cbom", bin_name = "cargo cbom", version, about)]
 #[command(
-    after_help = "Exit codes: 0 = ok, 1 = a finding matched --fail-on, 2 = error.\n\
+    after_help = "Exit codes: 0 = ok, 1 = a finding matched --fail-on (or a rule example failed \
+with --check-rules), 2 = error.\n\
 Results describe what is compiled in (from the dependency graph and enabled features), \
 not which functions your code calls."
 )]
@@ -88,6 +89,10 @@ struct Cli {
     /// Print the rules and exit
     #[arg(long)]
     list_rules: bool,
+
+    /// Run the examples in the rules (built-in and --rules files) and exit
+    #[arg(long, conflicts_with = "list_rules")]
+    check_rules: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -168,6 +173,9 @@ fn run() -> Result<ExitCode> {
     if cli.list_rules {
         list_rules(&rules)?;
         return Ok(ExitCode::SUCCESS);
+    }
+    if cli.check_rules {
+        return check_rules(&rules);
     }
 
     let target = if cli.metadata.is_some() || cli.all_targets {
@@ -288,6 +296,46 @@ fn write_report(report: &cargo_cbom::Report, format: Format, out: &mut dyn Write
         }
     }
     Ok(())
+}
+
+/// Runs every rule example; exit code 1 if any fails.
+fn check_rules(rules: &RuleSet) -> Result<ExitCode> {
+    let report = rules.check_examples();
+    let mut out = anstream::AutoStream::auto(io::stdout().lock());
+    for failure in &report.failures {
+        writeln!(out, "FAIL {failure}")?;
+    }
+    if !report.missing_match.is_empty() {
+        writeln!(
+            out,
+            "note: no example that matches: {}",
+            report.missing_match.join(", ")
+        )?;
+    }
+    if !report.missing_no_match.is_empty() {
+        writeln!(
+            out,
+            "note: version or feature conditions but no example with `matches = false`: {}",
+            report.missing_no_match.join(", ")
+        )?;
+    }
+    let outcome = if report.failures.is_empty() {
+        "all passed".to_string()
+    } else {
+        format!("{} failed", report.failures.len())
+    };
+    writeln!(
+        out,
+        "{} rules, {} examples: {outcome}",
+        rules.len(),
+        report.examples
+    )?;
+    out.flush()?;
+    Ok(if report.failures.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn list_rules(rules: &RuleSet) -> Result<()> {

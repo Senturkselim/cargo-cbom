@@ -60,6 +60,40 @@ fn pair(rule: &str, status: &str) -> (String, String) {
     (rule.to_string(), status.to_string())
 }
 
+fn cbom_on(name: &str) -> Value {
+    let out = run_on(name, &["--format", "cbom"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("valid JSON")
+}
+
+/// `name[-parameter set]` of every algorithm listed for one crate.
+fn algorithm_names(report: &Value, crate_name: &str) -> Vec<String> {
+    report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["package"]["name"] == crate_name)
+        .flat_map(|f| f["algorithms"].as_array().cloned().unwrap_or_default())
+        .map(|a| match a["parameter_set"].as_str() {
+            Some(p) => format!("{}-{p}", a["name"].as_str().unwrap()),
+            None => a["name"].as_str().unwrap().to_string(),
+        })
+        .collect()
+}
+
+/// A file in a per-test temporary directory.
+fn temp_file(test: &str, name: &str, contents: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("cargo-cbom-{test}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
 #[test]
 fn rustls_default_features_prefer_post_quantum() {
     let r = json_on("rustls_default", &[]);
@@ -121,6 +155,148 @@ fn reqwest_0_13_defaults_do_not_prefer_post_quantum() {
         .find(|f| f["package"]["name"] == "rustls")
         .unwrap();
     assert!(!rustls["targets"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn rustls_lists_certificate_signatures_and_ml_dsa_from_0_23_44() {
+    let names = algorithm_names(&json_on("rustls_default", &[]), "rustls");
+    for expected in [
+        "X25519MLKEM768",
+        "X25519",
+        "ECDH P-384",
+        "ECDSA P-521",
+        "Ed25519",
+        "RSA",
+        "ML-DSA-44",
+        "ML-DSA-65",
+        "ML-DSA-87",
+    ] {
+        assert!(names.iter().any(|n| n == expected), "{expected}: {names:?}");
+    }
+
+    // rustls 0.23.21: aws-lc-rs has P-521 but no ML-DSA yet.
+    let old = algorithm_names(&json_on("rustls_old", &[]), "rustls");
+    assert!(old.iter().all(|n| !n.starts_with("ML-DSA")), "{old:?}");
+    assert!(old.iter().any(|n| n == "ECDSA P-521"), "{old:?}");
+
+    // The ring provider verifies neither P-521 nor ML-DSA.
+    let ring = algorithm_names(&json_on("rustls_ring", &[]), "rustls");
+    assert!(
+        ring.iter()
+            .all(|n| n != "ECDSA P-521" && !n.starts_with("ML-DSA")),
+        "{ring:?}"
+    );
+}
+
+#[test]
+fn findings_and_cbom_record_the_analysis_basis() {
+    let r = json_on("rustls_default", &[]);
+    let basis = |rule: &str| {
+        r["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["rule"] == rule)
+            .unwrap()["basis"]
+            .clone()
+    };
+    assert_eq!(basis("rustls-pq-preferred"), "configured");
+    assert_eq!(basis("aws-lc-rs"), "compiled");
+
+    let bom = cbom_on("rustls_default");
+    let asset = |bom_ref: &str| {
+        bom["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["bom-ref"] == bom_ref)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {bom_ref}"))
+    };
+    let hybrid = asset("crypto/algorithm/x25519mlkem768/kem");
+    let identity = &hybrid["evidence"]["identity"][0];
+    assert_eq!(identity["field"], "name");
+    assert_eq!(identity["confidence"], 0.9);
+    assert_eq!(identity["methods"][0]["technique"], "manifest-analysis");
+    assert_eq!(
+        identity["methods"][0]["value"],
+        "rustls 0.23.46: rule rustls-pq-preferred"
+    );
+
+    // Only aws-lc-rs lists ML-KEM-512: provided, not used by default.
+    let mlkem = asset("crypto/algorithm/ml-kem/kem/512");
+    assert_eq!(mlkem["evidence"]["identity"][0]["confidence"], 0.5);
+
+    // ML-DSA-65 comes from both crates; the stronger basis wins overall.
+    let mldsa = asset("crypto/algorithm/ml-dsa/signature/65");
+    let identity = &mldsa["evidence"]["identity"][0];
+    assert_eq!(identity["methods"].as_array().unwrap().len(), 2);
+    assert_eq!(identity["confidence"], 0.9);
+}
+
+#[test]
+fn vendored_openssl_is_scanned_as_shipped_code() {
+    // openssl-src is only a build-dependency of openssl-sys, but the OpenSSL
+    // it builds is linked into the binary.
+    for extra in [&[][..], &["--include-build"][..]] {
+        let r = json_on("openssl_vendored", extra);
+        assert_eq!(
+            verdicts(&r, "openssl-src"),
+            [pair("openssl-src-pq", "hybrid")],
+            "{extra:?}"
+        );
+        assert!(
+            verdicts(&r, "openssl-sys").is_empty(),
+            "vendored, not the system library"
+        );
+        let f = r["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["package"]["name"] == "openssl-src")
+            .unwrap();
+        assert_eq!(f["scope"], "normal", "{extra:?}");
+        assert_eq!(
+            f["path"],
+            serde_json::json!([
+                "p_openssl_vendored 0.1.0",
+                "openssl 0.10.82",
+                "openssl-sys 0.9.118",
+                "openssl-src 300.6.1+3.6.3"
+            ])
+        );
+    }
+    // Its build-time dependencies (cc and friends) are not walked.
+    let r = json_on("openssl_vendored", &[]);
+    assert_eq!(r["packages_scanned"], 9);
+}
+
+#[test]
+fn workspace_members_unify_rustls_features() {
+    // p_api uses rustls' defaults (aws-lc-rs) and p_worker asks for ring;
+    // Cargo compiles one rustls with both providers.
+    let r = json_on("workspace", &[]);
+    let roots: Vec<&str> = r["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(roots, ["p_api", "p_worker"]);
+    assert_eq!(
+        verdicts(&r, "rustls"),
+        [pair("rustls-two-providers", "depends")]
+    );
+
+    let text = String::from_utf8(run_on("workspace", &[]).stdout).unwrap();
+    assert!(text.contains("p_ws (2 workspace members)"), "{text}");
+    assert!(text.contains("feature unification"), "{text}");
+
+    let bom = cbom_on("workspace");
+    assert_eq!(
+        bom["metadata"]["component"]["bom-ref"],
+        "cargo-workspace:p_ws"
+    );
 }
 
 #[test]
@@ -267,6 +443,42 @@ fn list_rules_prints_every_rule() {
 }
 
 #[test]
+fn check_rules_runs_every_example() {
+    let out = run(&["--check-rules"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.trim_end().ends_with("examples: all passed"), "{text}");
+    assert!(!text.contains("note:"), "{text}");
+
+    let rules = temp_file(
+        "check-rules",
+        "extra.toml",
+        r#"
+schema = 1
+[[rule]]
+id = "company-tls-wrapper"
+crate = "company-tls"
+title = "Internal TLS wrapper"
+features_all = ["pq"]
+status = "hybrid"
+reference = "https://example.org/policy"
+examples = [{ version = "1.0.0" }]
+"#,
+    );
+    let out = run(&["--check-rules", "--rules", rules.to_str().unwrap()]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("FAIL rule `company-tls-wrapper`, example 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("no example with `matches = false`: company-tls-wrapper"),
+        "{text}"
+    );
+}
+
+#[test]
 fn invoked_as_cargo_subcommand() {
     // `cargo cbom --list-rules` runs `cargo-cbom cbom --list-rules`.
     let out = run(&["cbom", "--list-rules"]);
@@ -323,11 +535,16 @@ fn cbom_output_is_valid_cyclonedx_1_6() {
     for name in [
         "rustls_default",
         "rustls_ring",
+        "rustls_awslc_nopq",
+        "rustls_both",
+        "rustls_old",
         "ureq3",
         "mldsa_old",
         "mixed",
         "reqwest013",
         "scopes",
+        "workspace",
+        "openssl_vendored",
     ] {
         let out = run_on(
             name,
@@ -397,6 +614,7 @@ fn cbom_output_is_deterministic() {
         ("reqwest013", &[][..]),
         ("mixed", &["--include-dev", "--include-build"][..]),
         ("scopes", &["--include-dev", "--include-build"][..]),
+        ("workspace", &[][..]),
     ] {
         let mut args = vec!["--format", "cbom"];
         args.extend_from_slice(extra);
