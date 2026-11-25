@@ -1,0 +1,45 @@
+name: Upstream check
+
+# Rules describe how crates behave in specific versions. Once a week, resolve
+# the probe projects in ci/probes.toml against the newest crates.io releases
+# and check that rule features still exist upstream. On drift, open an issue
+# (or comment on the open one) with the report.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  upstream:
+    name: probes and rule features
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build cargo-cbom
+        run: cargo build --release --locked
+      - name: check
+        id: check
+        run: python3 ci/check_upstream.py --bin target/release/cargo-cbom --report upstream-report.md
+      - name: open or update the tracking issue
+        if: failure() && steps.check.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          title="Upstream check: rules need attention"
+          number=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file upstream-report.md
+          else
+            gh issue create --title "$title" --body-file upstream-report.md
+          fi

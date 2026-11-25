@@ -1,0 +1,69 @@
+# Probe projects for the weekly upstream check (ci/check_upstream.py,
+# .github/workflows/upstream.yml).
+#
+# Each probe is a throwaway crate with these dependencies, resolved against the
+# newest crates.io releases. `expect` lists the TLS rules cargo-cbom must report
+# for it. When an upstream release changes a default, the check fails and opens
+# an issue. Expectations assume a Linux host, like the workflow.
+#
+# Keep this list in step with the "What it finds" table in README.md.
+
+[[probe]]
+name = "rustls, default features"
+dependencies = ['rustls = "*"']
+expect = ["rustls-pq-preferred"]
+
+[[probe]]
+name = "rustls, aws-lc-rs without prefer-post-quantum"
+dependencies = ['rustls = { version = "*", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }']
+expect = ["rustls-pq-not-preferred"]
+
+[[probe]]
+name = "rustls, ring provider"
+dependencies = ['rustls = { version = "*", default-features = false, features = ["ring", "std", "tls12"] }']
+expect = ["rustls-ring"]
+
+[[probe]]
+name = "reqwest, default features"
+dependencies = ['reqwest = "*"']
+expect = ["rustls-pq-not-preferred"]
+
+[[probe]]
+name = "reqwest 0.12 with rustls-tls"
+dependencies = ['reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }']
+expect = ["rustls-ring"]
+
+[[probe]]
+name = "hyper-rustls, default features"
+dependencies = ['hyper-rustls = "*"']
+expect = ["rustls-pq-not-preferred"]
+
+[[probe]]
+name = "tokio-rustls, default features"
+dependencies = ['tokio-rustls = "*"']
+expect = ["rustls-pq-not-preferred"]
+
+[[probe]]
+name = "ureq, default features"
+dependencies = ['ureq = "*"']
+expect = ["rustls-ring", "ureq-ring-default"]
+
+[[probe]]
+name = "boring"
+dependencies = ['boring = "*"']
+expect = ["boring-pq-default"]
+
+[[probe]]
+name = "openssl, vendored"
+dependencies = ['openssl = { version = "*", features = ["vendored"] }']
+expect = ["openssl-src-pq"]
+
+[[probe]]
+name = "openssl, system library"
+dependencies = ['openssl = "*"']
+expect = ["openssl-sys-system"]
+
+[[probe]]
+name = "native-tls"
+dependencies = ['native-tls = "*"']
+expect = ["native-tls", "openssl-sys-system"]
